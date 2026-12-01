@@ -1,0 +1,1582 @@
+{\rtf1\ansi\ansicpg950\cocoartf2822
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\margl1440\margr1440\vieww11520\viewh8400\viewkind0
+\pard\tx720\tx1440\tx2160\tx2880\tx3600\tx4320\tx5040\tx5760\tx6480\tx7200\tx7920\tx8640\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 EXT="$HOME/Downloads/YouTube CC Fixer 95 Extension"\
+mkdir -p "$EXT"\
+\
+cat <<'EOF' > "$EXT/manifest.json"\
+\{\
+  "manifest_version": 3,\
+  "name": "YouTube CC Fixer 95",\
+  "version": "6.1",\
+  "description": "Stabilize YouTube English CC -> Chinese subtitles with native timing, 8 classic fansub styles, and Win95 control panel.",\
+  "permissions": ["storage", "tabs"],\
+  "host_permissions": [\
+    "https://www.youtube.com/*",\
+    "https://translate.googleapis.com/*"\
+  ],\
+  "icons": \{\
+    "16": "icons/icon16.png",\
+    "32": "icons/icon32.png",\
+    "48": "icons/icon48.png",\
+    "128": "icons/icon128.png"\
+  \},\
+  "action": \{\
+    "default_popup": "popup.html",\
+    "default_title": "YouTube CC Fixer 95 v6.1",\
+    "default_icon": \{\
+      "16": "icons/icon16.png",\
+      "32": "icons/icon32.png",\
+      "48": "icons/icon48.png",\
+      "128": "icons/icon128.png"\
+    \}\
+  \},\
+  "background": \{\
+    "service_worker": "background.js"\
+  \},\
+  "content_scripts": [\
+    \{\
+      "matches": ["https://www.youtube.com/*"],\
+      "js": ["hook.js"],\
+      "run_at": "document_start",\
+      "world": "MAIN"\
+    \},\
+    \{\
+      "matches": ["https://www.youtube.com/*"],\
+      "js": ["subtitle_core.js", "content.js"],\
+      "run_at": "document_start",\
+      "world": "ISOLATED"\
+    \}\
+  ]\
+\}\
+EOF\
+\
+cat <<'EOF' > "$EXT/subtitle_core.js"\
+(function (root) \{\
+    'use strict';\
+\
+    const SOUND_TAG_RE = /[\\[\\(]\\s*(?:music|applause|laughter|cheering|sighs?|gasps?|groans?|silence|inaudible|foreign|singing|beeps?|bell|clapping|background\\s+noise|sound|audio)\\s*[\\]\\)]/gi;\
+    const ABBREV_RE = /^(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\\.g|i\\.e|U\\.S|U\\.K|a\\.m|p\\.m)\\.$/i;\
+    const CONJ_BREAK_WORDS = new Set([\
+        'and', 'but', 'so', 'because', 'when', 'while', 'where', 'which', 'who',\
+        'that', 'although', 'though', 'before', 'after', 'if', 'since', 'until', 'unless'\
+    ]);\
+\
+    function decodeHtmlEntities(s) \{\
+        return String(s || '')\
+            .replace(/&amp;/g, '&')\
+            .replace(/&lt;/g, '<')\
+            .replace(/&gt;/g, '>')\
+            .replace(/&quot;/g, '"')\
+            .replace(/&#39;|&apos;/g, "'")\
+            .replace(/&#(\\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))\
+            .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCharCode(parseInt(h, 16)));\
+    \}\
+\
+    function cleanText(text) \{\
+        let s = decodeHtmlEntities(text);\
+        s = s.replace(/<[^>]+>/g, '');\
+        s = s.replace(SOUND_TAG_RE, '');\
+        s = s.replace(/[\\u266a\\u266b]+/g, '');\
+        s = s.replace(/(?:^|(?<=[.!?\\s]))>>+\\s*/g, '');\
+        return s.replace(/\\s+/g, ' ').trim();\
+    \}\
+\
+    function joinTokens(tokens) \{\
+        const out = [];\
+        for (const t of tokens) \{\
+            if (!t) continue;\
+            if (out.length === 0) out.push(t);\
+            else if (',.!?;:)]\}'.includes(t[0])) out.push(t);\
+            else out.push(' ' + t);\
+        \}\
+        return out.join('').trim();\
+    \}\
+\
+    function endsSentence(tok) \{\
+        const stripped = (tok || '').replace(/["'\\u201d\\u2019)\\]]+$/g, '');\
+        if (!stripped) return false;\
+        const last = stripped[stripped.length - 1];\
+        if (last !== '.' && last !== '?' && last !== '!') return false;\
+        if (ABBREV_RE.test(stripped) || /^\\d+\\.\\d*$/.test(stripped)) return false;\
+        return true;\
+    \}\
+\
+    function endsClause(tok) \{\
+        const stripped = (tok || '').replace(/["'\\u201d\\u2019)\\]]+$/g, '');\
+        if (!stripped) return false;\
+        const last = stripped[stripped.length - 1];\
+        return last === ',' || last === ';' || last === ':';\
+    \}\
+\
+    function fixOverlaps(cues) \{\
+        for (let i = 0; i < cues.length - 1; i++) \{\
+            if (cues[i].end_ms > cues[i + 1].start_ms) \{\
+                cues[i].end_ms = cues[i + 1].start_ms;\
+            \}\
+        \}\
+        return cues.filter(c => c.end_ms > c.start_ms);\
+    \}\
+\
+    function resegmentWords(words) \{\
+        if (!words || words.length === 0) return [];\
+        const maxChars = 58, maxWords = 11, pauseBreakMs = 700;\
+        const cues = [];\
+        let cur = [];\
+\
+        function flush(chunk) \{\
+            if (!chunk || chunk.length === 0) return;\
+            const txt = joinTokens(chunk.map(w => w.text));\
+            if (!txt) return;\
+            const st = chunk[0].start_ms;\
+            const ed = Math.max(st + 400, chunk[chunk.length - 1].end_ms);\
+            cues.push(\{ start_ms: st, end_ms: ed, en: txt, zh: '' \});\
+        \}\
+\
+        let i = 0;\
+        while (i < words.length) \{\
+            const w = words[i];\
+            if (cur.length >= 2 && (w.start_ms - cur[cur.length - 1].end_ms) >= pauseBreakMs) \{\
+                flush(cur);\
+                cur = [];\
+            \}\
+            cur.push(w);\
+            const curTxt = joinTokens(cur.map(x => x.text));\
+\
+            if (endsSentence(w.text)) \{\
+                flush(cur);\
+                cur = [];\
+                i++;\
+                continue;\
+            \}\
+\
+            if (curTxt.length >= maxChars || cur.length >= maxWords) \{\
+                const nearEnd = (i + 1 < words.length && endsSentence(words[i + 1].text)) ||\
+                                (i + 2 < words.length && endsSentence(words[i + 2].text));\
+                if (nearEnd && curTxt.length <= maxChars + 18) \{\
+                    i++;\
+                    continue;\
+                \}\
+\
+                let bestSplit = cur.length - 1;\
+                let bestScore = -1;\
+                for (let k = 3; k < cur.length - 1; k++) \{\
+                    let score = 0;\
+                    if (endsClause(cur[k].text)) score += 100;\
+                    const gapK = cur[k + 1].start_ms - cur[k].end_ms;\
+                    if (gapK >= 200) score += Math.min(80, Math.floor(gapK / 5));\
+                    const nextWord = cur[k + 1].text.toLowerCase().replace(/^["']|["']$/g, '');\
+                    if (CONJ_BREAK_WORDS.has(nextWord)) score += 40;\
+                    if (score > bestScore) \{\
+                        bestScore = score;\
+                        bestSplit = k;\
+                    \}\
+                \}\
+                flush(cur.slice(0, bestSplit + 1));\
+                cur = cur.slice(bestSplit + 1);\
+            \}\
+            i++;\
+        \}\
+        flush(cur);\
+        return fixOverlaps(cues);\
+    \}\
+\
+    function parseJson3(raw) \{\
+        const obj = JSON.parse(raw);\
+        const rawEvents = Array.isArray(obj.events) ? obj.events : [];\
+        const nonEmpty = [];\
+        for (const ev of rawEvents) \{\
+            if (!ev.segs || ev.tStartMs === undefined) continue;\
+            if (!cleanText(ev.segs.map(s => s.utf8 || '').join(''))) continue;\
+            nonEmpty.push(ev);\
+        \}\
+\
+        const words = [];\
+        for (let idx = 0; idx < nonEmpty.length; idx++) \{\
+            const ev = nonEmpty[idx];\
+            const baseSt = parseInt(ev.tStartMs, 10) || 0;\
+            const dur = parseInt(ev.dDurationMs || 0, 10) || 0;\
+            const nextSt = (idx + 1 < nonEmpty.length)\
+                ? (parseInt(nonEmpty[idx + 1].tStartMs, 10) || 0)\
+                : (baseSt + (dur > 0 ? dur : 3000));\
+            const evEnd = Math.min(baseSt + (dur > 0 ? dur : 3000), Math.max(baseSt + 300, nextSt));\
+\
+            const segs = ev.segs;\
+            const hasOffsets = segs.some(s => (parseInt(s.tOffsetMs || 0, 10) || 0) > 0);\
+            if (hasOffsets) \{\
+                const evWords = [];\
+                for (const s of segs) \{\
+                    const tOff = parseInt(s.tOffsetMs || 0, 10) || 0;\
+                    const cleaned = cleanText(s.utf8 || '');\
+                    if (!cleaned) continue;\
+                    const parts = cleaned.includes(' ') ? cleaned.split(' ') : [cleaned];\
+                    const wSt = baseSt + tOff;\
+                    for (let pIdx = 0; pIdx < parts.length; pIdx++) \{\
+                        if (parts[pIdx]) evWords.push(\{ text: parts[pIdx], start_ms: wSt + pIdx * 180 \});\
+                    \}\
+                \}\
+                for (let wi = 0; wi < evWords.length; wi++) \{\
+                    evWords[wi].end_ms = (wi + 1 < evWords.length)\
+                        ? Math.max(evWords[wi].start_ms + 80, evWords[wi + 1].start_ms)\
+                        : Math.max(evWords[wi].start_ms + 250, evEnd);\
+                \}\
+                for (const w of evWords) words.push(w);\
+            \} else \{\
+                const rawText = cleanText(segs.map(s => s.utf8 || '').join(''));\
+                if (!rawText) continue;\
+                const parts = rawText.includes(' ') ? rawText.split(' ') : [rawText];\
+                const totalChars = Math.max(1, parts.reduce((a, b) => a + b.length, 0));\
+                const span = Math.max(300, evEnd - baseSt);\
+                let acc = 0;\
+                for (const p of parts) \{\
+                    const wSt = baseSt + Math.floor(span * acc / totalChars);\
+                    acc += p.length;\
+                    const wEd = baseSt + Math.floor(span * acc / totalChars);\
+                    words.push(\{ text: p, start_ms: wSt, end_ms: Math.max(wSt + 120, wEd) \});\
+                \}\
+            \}\
+        \}\
+        return resegmentWords(words);\
+    \}\
+\
+    function parseTimedtextXml(raw) \{\
+        const words = [];\
+        const tagRe = /<(p|text)\\b([^>]*)>([\\s\\S]*?)<\\/\\1>/gi;\
+        let m;\
+        while ((m = tagRe.exec(raw)) !== null) \{\
+            const attrs = m[2];\
+            const inner = cleanText(m[3]);\
+            if (!inner) continue;\
+            let baseSt = 0, dur = 3000;\
+            const tMatch = /\\bt="(\\d+)"/i.exec(attrs);\
+            const dMatch = /\\bd="(\\d+)"/i.exec(attrs);\
+            const sMatch = /\\bstart="([\\d.]+)"/i.exec(attrs);\
+            const durMatch = /\\bdur="([\\d.]+)"/i.exec(attrs);\
+            if (tMatch) \{\
+                baseSt = parseInt(tMatch[1], 10);\
+                if (dMatch) dur = parseInt(dMatch[1], 10) || 3000;\
+            \} else if (sMatch) \{\
+                baseSt = Math.round(parseFloat(sMatch[1]) * 1000);\
+                if (durMatch) dur = Math.round(parseFloat(durMatch[1]) * 1000) || 3000;\
+            \} else \{\
+                continue;\
+            \}\
+            const parts = inner.includes(' ') ? inner.split(' ') : [inner];\
+            const totalChars = Math.max(1, parts.reduce((a, b) => a + b.length, 0));\
+            const span = Math.max(300, dur);\
+            let acc = 0;\
+            for (const p of parts) \{\
+                const wSt = baseSt + Math.floor(span * acc / totalChars);\
+                acc += p.length;\
+                const wEd = baseSt + Math.floor(span * acc / totalChars);\
+                words.push(\{ text: p, start_ms: wSt, end_ms: Math.max(wSt + 120, wEd) \});\
+            \}\
+        \}\
+        return resegmentWords(words);\
+    \}\
+\
+    function vttTsToMs(ts) \{\
+        const p = ts.trim().split(':');\
+        const [h, m, s] = (p.length === 3) ? p : ['0', p[0], p[1]];\
+        const [sec, ms] = s.split('.');\
+        return (parseInt(h, 10) * 3600 + parseInt(m, 10) * 60 + parseInt(sec, 10)) * 1000 +\
+               parseInt((ms + '000').slice(0, 3), 10);\
+    \}\
+\
+    function parseVtt(raw) \{\
+        const tsPat = /((?:\\d\{2\}:)?\\d\{2\}:\\d\{2\}\\.\\d\{3\})\\s*-->\\s*((?:\\d\{2\}:)?\\d\{2\}:\\d\{2\}\\.\\d\{3\})/;\
+        const cues = [], seen = [];\
+        for (const block of raw.trim().split(/\\r?\\n\\s*\\r?\\n/)) \{\
+            const lines = block.split(/\\r?\\n/).map(l => l.trim()).filter(Boolean);\
+            let tsIdx = -1, st = 0, ed = 0;\
+            for (let idx = 0; idx < lines.length; idx++) \{\
+                const m = tsPat.exec(lines[idx]);\
+                if (m) \{ tsIdx = idx; st = vttTsToMs(m[1]); ed = vttTsToMs(m[2]); break; \}\
+            \}\
+            if (tsIdx === -1) continue;\
+            const body = lines.slice(tsIdx + 1).map(cleanText).filter(Boolean);\
+            if (!body.length) continue;\
+            const dedup = body.filter(l => !(seen.length && l === seen[seen.length - 1]) && !seen.slice(-3).includes(l));\
+            const text = dedup.join(' ').trim();\
+            if (!text) continue;\
+            if (cues.length && text.startsWith(cues[cues.length - 1].en) && text.length > cues[cues.length - 1].en.length &&\
+                st - cues[cues.length - 1].start_ms < 2000 && cues[cues.length - 1].en.length < 60) \{\
+                cues[cues.length - 1].en = text;\
+                cues[cues.length - 1].end_ms = Math.max(cues[cues.length - 1].end_ms, ed);\
+                seen.push(text);\
+                continue;\
+            \}\
+            if (cues.length && text === cues[cues.length - 1].en) \{\
+                cues[cues.length - 1].end_ms = Math.max(cues[cues.length - 1].end_ms, ed);\
+                continue;\
+            \}\
+            cues.push(\{ start_ms: st, end_ms: ed, en: text, zh: '' \});\
+            for (const b of body) seen.push(b);\
+        \}\
+        return fixOverlaps(cues);\
+    \}\
+\
+    function parseAnySubtitle(raw) \{\
+        const s = (raw || '').trimStart();\
+        if (s.startsWith('\{')) return parseJson3(raw);\
+        if (s.startsWith('<')) return parseTimedtextXml(raw);\
+        return parseVtt(raw);\
+    \}\
+\
+    function inspectVideoTrackEligibility(tracks) \{\
+        if (!Array.isArray(tracks) || tracks.length === 0) return \{ eligible: false, track: null \};\
+        const hasChineseAsr = tracks.some(t => /^zh/i.test(t.languageCode || '') && (t.kind === 'asr' || /^a\\.zh/i.test(t.vssId || '')));\
+        const hasEnglishAsrOrOrig = tracks.some(t => /^en(-|$)/i.test(t.languageCode || '') && (t.kind === 'asr' || /^a\\.en/i.test(t.vssId || '')));\
+        const hasChineseManual = tracks.some(t => /^zh/i.test(t.languageCode || '') && t.kind !== 'asr');\
+        if (hasChineseAsr) return \{ eligible: false, track: null \};\
+        if (hasChineseManual && !hasEnglishAsrOrOrig) return \{ eligible: false, track: null \};\
+\
+        const enTracks = tracks.filter(t => /^en(-|$)/i.test(t.languageCode || ''));\
+        if (enTracks.length === 0) return \{ eligible: false, track: null \};\
+        const bestEn = enTracks.find(t => t.kind !== 'asr') || enTracks[0];\
+        return \{ eligible: true, track: bestEn \};\
+    \}\
+\
+    function parseGoogleTranslateJson(data) \{\
+        if (Array.isArray(data) && data.length > 0 && Array.isArray(data[0])) \{\
+            return data[0].filter(it => Array.isArray(it) && typeof it[0] === 'string').map(it => it[0]).join('');\
+        \}\
+        if (Array.isArray(data) && data.length > 0 && typeof data[0] === 'string') \{\
+            return data.join('');\
+        \}\
+        throw new Error('Unexpected Google Translate response');\
+    \}\
+\
+    function msToSrtTs(ms) \{\
+        const h = Math.floor(ms / 3600000); ms %= 3600000;\
+        const m = Math.floor(ms / 60000); ms %= 60000;\
+        const s = Math.floor(ms / 1000); ms %= 1000;\
+        const p2 = n => String(n).padStart(2, '0');\
+        const p3 = n => String(n).padStart(3, '0');\
+        return `$\{p2(h)\}:$\{p2(m)\}:$\{p2(s)\},$\{p3(ms)\}`;\
+    \}\
+\
+    function cuesToSrt(cues) \{\
+        return cues.map((c, i) => \{\
+            const zh = (c.zh || '').trim();\
+            const en = (c.en || '').trim();\
+            return `$\{i + 1\}\\r\\n$\{msToSrtTs(c.start_ms)\} --> $\{msToSrtTs(c.end_ms)\}\\r\\n$\{zh ? zh + '\\r\\n' + en : en\}`;\
+        \}).join('\\r\\n\\r\\n') + '\\r\\n';\
+    \}\
+\
+    const SubtitleCore = \{\
+        cleanText, parseJson3, parseTimedtextXml, parseVtt, parseAnySubtitle,\
+        inspectVideoTrackEligibility, parseGoogleTranslateJson, cuesToSrt, msToSrtTs\
+    \};\
+\
+    if (typeof module !== 'undefined' && module.exports) module.exports = SubtitleCore;\
+    else root.SubtitleCore = SubtitleCore;\
+\})(typeof globalThis !== 'undefined' ? globalThis : self);\
+EOF\
+\
+cat <<'EOF' > "$EXT/hook.js"\
+(function () \{\
+    'use strict';\
+    if (window.__ytccFixer95Hooked) return;\
+    window.__ytccFixer95Hooked = true;\
+\
+    function postHook(type, payload) \{\
+        try \{\
+            window.postMessage(Object.assign(\{ source: 'YTCC_FIXER_95_HOOK', type \}, payload), '*');\
+        \} catch (e) \{\}\
+    \}\
+\
+    function maybeEmitTimedtext(urlStr, text) \{\
+        if (!urlStr || !text || text.trim().length < 20) return;\
+        if (!urlStr.includes('/api/timedtext') || urlStr.includes('tlang=')) return;\
+        try \{\
+            const u = new URL(urlStr, location.origin);\
+            const lang = (u.searchParams.get('lang') || '').toLowerCase();\
+            if (!/^en(-|$)/i.test(lang)) return;\
+            postHook('TIMEDTEXT', \{ url: u.toString(), text \});\
+        \} catch (e) \{\}\
+    \}\
+\
+    const origFetch = window.fetch;\
+    window.fetch = async function (input, init) \{\
+        const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');\
+        const resp = await origFetch.apply(this, arguments);\
+        if (url && url.includes('/api/timedtext') && !url.includes('tlang=')) \{\
+            try \{ resp.clone().text().then(t => maybeEmitTimedtext(url, t)).catch(() => \{\}); \} catch (e) \{\}\
+        \}\
+        return resp;\
+    \};\
+\
+    const origOpen = window.XMLHttpRequest.prototype.open;\
+    window.XMLHttpRequest.prototype.open = function (method, url) \{\
+        this._ytccUrl = typeof url === 'string' ? url : (url ? String(url) : '');\
+        return origOpen.apply(this, arguments);\
+    \};\
+    const origSend = window.XMLHttpRequest.prototype.send;\
+    window.XMLHttpRequest.prototype.send = function () \{\
+        if (this._ytccUrl && this._ytccUrl.includes('/api/timedtext') && !this._ytccUrl.includes('tlang=')) \{\
+            this.addEventListener('load', function () \{\
+                try \{\
+                    const rt = this.responseType;\
+                    let text = '';\
+                    if (rt === '' || rt === 'text') text = this.responseText || '';\
+                    else if (rt === 'json' && this.response) text = JSON.stringify(this.response);\
+                    else if (rt === 'arraybuffer' && this.response) text = new TextDecoder('utf-8').decode(new Uint8Array(this.response));\
+                    maybeEmitTimedtext(this._ytccUrl, text);\
+                \} catch (e) \{\}\
+            \});\
+        \}\
+        return origSend.apply(this, arguments);\
+    \};\
+\
+    window.addEventListener('message', (e) => \{\
+        if (e.source !== window || !e.data || e.data.source !== 'YTCC_FIXER_95_CONTENT') return;\
+        if (e.data.type === 'REQ_PLAYER') \{\
+            const vid = e.data.vid;\
+            let tracks = null;\
+            const mp = document.getElementById('movie_player');\
+            const pr1 = (mp && typeof mp.getPlayerResponse === 'function') ? mp.getPlayerResponse() : null;\
+            if (pr1 && pr1.videoDetails && pr1.videoDetails.videoId === vid) \{\
+                tracks = pr1.captions && pr1.captions.playerCaptionsTracklistRenderer ? pr1.captions.playerCaptionsTracklistRenderer.captionTracks : [];\
+            \} else if (window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.videoDetails && window.ytInitialPlayerResponse.videoDetails.videoId === vid) \{\
+                const pr2 = window.ytInitialPlayerResponse;\
+                tracks = pr2.captions && pr2.captions.playerCaptionsTracklistRenderer ? pr2.captions.playerCaptionsTracklistRenderer.captionTracks : [];\
+            \}\
+            postHook('PLAYER_RESP', \{ vid, tracks \});\
+        \}\
+    \});\
+\})();\
+EOF\
+\
+cat <<'EOF' > "$EXT/background.js"\
+'use strict';\
+if (typeof importScripts === 'function') \{\
+    importScripts('subtitle_core.js');\
+\}\
+\
+const APP_VERSION = '6.1';\
+const CACHE_VERSION = 2;\
+const FIRST_CHUNK_CUES = 36;\
+const GOOGLE_BATCH = 12;\
+const GOOGLE_WORKERS = 3;\
+const MAX_CACHED_VIDEOS = 30;\
+\
+const _JOBS = new Map();\
+const _PORTS = new Map();\
+const _LOGS = [];\
+let _LAST_VID = '';\
+\
+function addLog(msg) \{\
+    const d = new Date();\
+    const p2 = n => String(n).padStart(2, '0');\
+    const line = `[$\{p2(d.getHours())\}:$\{p2(d.getMinutes())\}:$\{p2(d.getSeconds())\}] $\{msg\}`;\
+    _LOGS.push(line);\
+    if (_LOGS.length > 150) _LOGS.shift();\
+    try \{\
+        if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) \{\
+            chrome.runtime.sendMessage(\{ type: 'LOG_UPDATE', logs: _LOGS, lastVid: _LAST_VID \}).catch(() => \{\});\
+        \}\
+    \} catch (e) \{\}\
+\}\
+\
+function sleep(ms) \{ return new Promise(r => setTimeout(r, ms)); \}\
+\
+async function googleTranslateSingle(text) \{\
+    const q = encodeURIComponent(text);\
+    const clients = ['dict-chrome-ex', 'gtx'];\
+    let lastErr = null;\
+    for (const client of clients) \{\
+        const url = `https://translate.googleapis.com/translate_a/single?client=$\{client\}&sl=en&tl=zh-CN&dt=t&q=$\{q\}`;\
+        for (let attempt = 0; attempt < 2; attempt++) \{\
+            try \{\
+                const resp = await fetch(url);\
+                if (!resp.ok) throw new Error(`HTTP $\{resp.status\}`);\
+                const data = await resp.json();\
+                return SubtitleCore.parseGoogleTranslateJson(data);\
+            \} catch (e) \{\
+                lastErr = e;\
+                await sleep(250 * (attempt + 1));\
+            \}\
+        \}\
+    \}\
+    throw lastErr || new Error('Google Translate failed');\
+\}\
+\
+async function googleTranslateBatch(lines) \{\
+    const cleaned = lines.map(l => l.replace(/\\n/g, ' ').trim());\
+    const joined = cleaned.join('\\n');\
+    if (joined.length <= 950) \{\
+        try \{\
+            const tr = await googleTranslateSingle(joined);\
+            const parts = tr.split(/\\r?\\n/).map(p => p.trim()).filter(Boolean);\
+            if (parts.length === cleaned.length) return parts;\
+        \} catch (e) \{\}\
+    \}\
+    const out = [];\
+    for (const l of cleaned) \{\
+        try \{ out.push((await googleTranslateSingle(l)).trim() || l); \}\
+        catch (e) \{ out.push(l); \}\
+    \}\
+    return out;\
+\}\
+\
+async function translateSlice(cues, indices, job, vid) \{\
+    if (!indices.length) return;\
+    const batches = [];\
+    for (let i = 0; i < indices.length; i += GOOGLE_BATCH) batches.push(indices.slice(i, i + GOOGLE_BATCH));\
+    let cursor = 0;\
+    async function worker() \{\
+        while (cursor < batches.length) \{\
+            const b = batches[cursor++];\
+            const zhList = await googleTranslateBatch(b.map(k => cues[k].en));\
+            for (let i = 0; i < b.length; i++) cues[b[i]].zh = zhList[i];\
+            job.done += b.length;\
+            addLog(`[$\{vid\}] Google: $\{job.done\}/$\{job.total\}`);\
+            notifyPorts(vid, jobSnapshot(job));\
+        \}\
+    \}\
+    const workers = [];\
+    const nW = Math.min(GOOGLE_WORKERS, batches.length);\
+    for (let w = 0; w < nW; w++) workers.push(worker());\
+    await Promise.all(workers);\
+\}\
+\
+function jobSnapshot(job) \{\
+    return \{\
+        video_id: job.video_id, status: job.status, done: job.done, total: job.total,\
+        cues: job.cues.map(c => (\{ start_ms: c.start_ms, end_ms: c.end_ms, en: c.en, zh: c.zh \}))\
+    \};\
+\}\
+\
+function notifyPorts(vid, snapshot) \{\
+    const set = _PORTS.get(vid);\
+    if (!set) return;\
+    for (const port of set) \{\
+        try \{ port.postMessage(\{ type: 'PROGRESS', payload: snapshot \}); \} catch (e) \{\}\
+    \}\
+\}\
+\
+async function saveCache(vid, cues) \{\
+    try \{\
+        const key = `sub_$\{vid\}`;\
+        const obj = \{ v: CACHE_VERSION, video_id: vid, status: 'done', done: cues.length, total: cues.length, cues \};\
+        const res = await chrome.storage.local.get(['sub_index']);\
+        let idx = Array.isArray(res.sub_index) ? res.sub_index.filter(x => x !== vid) : [];\
+        idx.push(vid);\
+        const toRemove = [];\
+        while (idx.length > MAX_CACHED_VIDEOS) toRemove.push(`sub_$\{idx.shift()\}`);\
+        if (toRemove.length) await chrome.storage.local.remove(toRemove);\
+        await chrome.storage.local.set(\{ [key]: obj, sub_index: idx \});\
+    \} catch (e) \{\
+        addLog(`[$\{vid\}] Cache save warn: $\{e.message\}`);\
+    \}\
+\}\
+\
+async function checkCache(vid) \{\
+    if (_JOBS.has(vid)) return jobSnapshot(_JOBS.get(vid));\
+    const res = await chrome.storage.local.get([`sub_$\{vid\}`]);\
+    const d = res[`sub_$\{vid\}`];\
+    if (d && (d.v || 1) >= CACHE_VERSION) \{\
+        return \{ video_id: vid, status: 'done', done: d.cues.length, total: d.cues.length, cues: d.cues \};\
+    \}\
+    return null;\
+\}\
+\
+async function startOrGetProgressive(vid, rawSub, currentMs) \{\
+    const cached = await checkCache(vid);\
+    if (cached) return cached;\
+\
+    const cues = SubtitleCore.parseAnySubtitle(rawSub);\
+    if (!cues || cues.length === 0) throw new Error('Empty subtitle track');\
+\
+    let startIdx = cues.findIndex(c => c.end_ms >= (currentMs || 0));\
+    if (startIdx < 0) startIdx = 0;\
+    const ordered = [];\
+    for (let i = startIdx; i < cues.length; i++) ordered.push(i);\
+    for (let i = 0; i < startIdx; i++) ordered.push(i);\
+\
+    const firstPart = ordered.slice(0, FIRST_CHUNK_CUES);\
+    const restPart = ordered.slice(FIRST_CHUNK_CUES);\
+    const job = \{ video_id: vid, cues, total: cues.length, done: 0, status: 'translating' \};\
+    _JOBS.set(vid, job);\
+\
+    const t0 = Date.now();\
+    addLog(`[$\{vid\}] Priority chunk: $\{firstPart.length\}/$\{cues.length\} cues...`);\
+    await translateSlice(cues, firstPart, job, vid);\
+    addLog(`[$\{vid\}] First chunk ready in $\{((Date.now() - t0) / 1000).toFixed(1)\}s!`);\
+\
+    if (restPart.length === 0) \{\
+        job.status = 'done';\
+        await saveCache(vid, cues);\
+        _JOBS.delete(vid);\
+    \} else \{\
+        (async () => \{\
+            try \{\
+                await translateSlice(cues, restPart, job, vid);\
+                job.status = 'done';\
+                await saveCache(vid, cues);\
+                addLog(`[$\{vid\}] Done! $\{cues.length\} cues cached in $\{((Date.now() - t0) / 1000).toFixed(1)\}s.`);\
+                notifyPorts(vid, jobSnapshot(job));\
+            \} catch (e) \{\
+                job.status = 'error';\
+                addLog(`[$\{vid\}] Background error: $\{e.message\}`);\
+            \} finally \{\
+                _JOBS.delete(vid);\
+            \}\
+        \})();\
+    \}\
+    return jobSnapshot(job);\
+\}\
+\
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onConnect) \{\
+    chrome.runtime.onConnect.addListener((port) => \{\
+        if (!port.name.startsWith('ytcc_')) return;\
+        const vid = port.name.slice(5);\
+        if (!_PORTS.has(vid)) _PORTS.set(vid, new Set());\
+        _PORTS.get(vid).add(port);\
+        port.onDisconnect.addListener(() => \{\
+            const s = _PORTS.get(vid);\
+            if (s) \{ s.delete(port); if (s.size === 0) _PORTS.delete(vid); \}\
+        \});\
+    \});\
+\
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => \{\
+        (async () => \{\
+            if (msg.type === 'PING') \{\
+                _LAST_VID = msg.vid || '';\
+                addLog(`[Browser] Connected on EN video: $\{_LAST_VID\}`);\
+                sendResponse(\{ ok: true \});\
+            \} else if (msg.type === 'CHECK_CACHE') \{\
+                const hit = await checkCache(msg.vid);\
+                addLog(`[Cache] $\{msg.vid\} -> $\{hit ? 'HIT' : 'MISS'\}`);\
+                sendResponse(\{ ok: true, data: hit \});\
+            \} else if (msg.type === 'START_SUBS') \{\
+                _LAST_VID = msg.vid;\
+                addLog(`[Translate] $\{msg.vid\} ($\{(msg.rawSub || '').length\} bytes)`);\
+                const data = await startOrGetProgressive(msg.vid, msg.rawSub, msg.currentMs || 0);\
+                sendResponse(\{ ok: true, data \});\
+            \} else if (msg.type === 'GET_STATE') \{\
+                const res = await chrome.storage.local.get(['ccfixer_enabled', 'sub_index']);\
+                const enabled = res.ccfixer_enabled !== false;\
+                const count = Array.isArray(res.sub_index) ? res.sub_index.length : 0;\
+                sendResponse(\{ ok: true, version: APP_VERSION, enabled, cachedCount: count, lastVid: _LAST_VID, logs: _LOGS \});\
+            \} else if (msg.type === 'SET_ENABLED') \{\
+                await chrome.storage.local.set(\{ ccfixer_enabled: !!msg.enabled \});\
+                addLog(`[System] Global switch -> $\{msg.enabled ? 'ON' : 'OFF'\}`);\
+                sendResponse(\{ ok: true \});\
+            \} else if (msg.type === 'CLEAR_CACHE') \{\
+                const res = await chrome.storage.local.get(['sub_index']);\
+                const keys = (Array.isArray(res.sub_index) ? res.sub_index : []).map(v => `sub_$\{v\}`);\
+                keys.push('sub_index');\
+                await chrome.storage.local.remove(keys);\
+                _JOBS.clear();\
+                addLog('[System] Cleared local subtitle cache.');\
+                sendResponse(\{ ok: true \});\
+            \} else if (msg.type === 'EXPORT_SRT') \{\
+                const vid = msg.vid || _LAST_VID;\
+                const d = vid ? await checkCache(vid) : null;\
+                if (!d || !d.cues || !d.cues.length) \{\
+                    sendResponse(\{ ok: false, error: 'Current video has no cached subtitles yet.' \});\
+                \} else \{\
+                    sendResponse(\{ ok: true, vid, srt: SubtitleCore.cuesToSrt(d.cues) \});\
+                \}\
+            \}\
+        \})().catch(err => sendResponse(\{ ok: false, error: err.message || String(err) \}));\
+        return true;\
+    \});\
+    addLog(`YouTube CC Fixer 95 v$\{APP_VERSION\} service worker ready.`);\
+\}\
+EOF\
+\
+cat <<'EOF' > "$EXT/content.js"\
+(function () \{\
+    'use strict';\
+\
+    const OPTIMAL_EN_ZH_RATIO = 0.69;\
+    const PRESETS = [\
+        \{ name: '\\u732a\\u732a', scale: 0.072, bottom: 0.035, bg: 'transparent', pad: '0 8px', radius: '0px', font: '"Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", sans-serif', weight: '400', color: '#F2F2F2', spacing: '0.04em', outline: 'classic', enColor: '#FFE066' \},\
+        \{ name: 'Netflix', scale: 0.062, bottom: 0.045, bg: 'transparent', pad: '0 8px', radius: '0px', font: '"Netflix Sans", "Microsoft YaHei", "Segoe UI", Arial, sans-serif', weight: '700', color: '#FFFFFF', spacing: '0.02em', outline: 'soft', enColor: '#E5E5E5' \},\
+        \{ name: '\\u7231\\u5947\\u827a', scale: 0.056, bottom: 0.045, bg: 'rgba(0, 0, 0, 0.68)', pad: '5px 14px', radius: '6px', font: '"Microsoft YaHei", "PingFang SC", sans-serif', weight: '500', color: '#FFFFFF', spacing: '0.02em', outline: 'none', enColor: '#D8D8D8' \},\
+        \{ name: '\\u817e\\u8baf', scale: 0.058, bottom: 0.042, bg: 'transparent', pad: '0 8px', radius: '0px', font: '"Microsoft YaHei", "PingFang SC", sans-serif', weight: '600', color: '#FFFDF0', spacing: '0.03em', outline: 'medium', enColor: '#F5E6B3' \},\
+        \{ name: '\\u6296\\u97f3', scale: 0.068, bottom: 0.065, bg: 'transparent', pad: '0 8px', radius: '0px', font: '"Microsoft YaHei", "SimHei", sans-serif', weight: '700', color: '#FFE600', spacing: '0.02em', outline: 'heavy', enColor: '#FFFFFF' \},\
+        \{ name: 'HBO', scale: 0.058, bottom: 0.050, bg: 'rgba(0, 0, 0, 0.42)', pad: '4px 12px', radius: '3px', font: '"Segoe UI", "Microsoft YaHei", Arial, sans-serif', weight: '600', color: '#FFFFFF', spacing: '0.015em', outline: 'soft', enColor: '#CCCCCC' \},\
+        \{ name: 'IMAX', scale: 0.075, bottom: 0.038, bg: 'transparent', pad: '0 10px', radius: '0px', font: '"Microsoft YaHei", "PingFang SC", sans-serif', weight: '500', color: '#F5F5F5', spacing: '0.08em', outline: 'heavy', enColor: '#D9D9D9' \},\
+        \{ name: '\\u4eba\\u4eba', scale: 0.060, bottom: 0.038, bg: 'transparent', pad: '0 8px', radius: '0px', font: '"Microsoft YaHei", "SimHei", sans-serif', weight: '700', color: '#FFE066', spacing: '0.02em', outline: 'heavy', enColor: '#FFFFFF' \}\
+    ];\
+\
+    let globalEnabled = true;\
+    let currentVid = null;\
+    let videoIsEligible = false;\
+    let cues = [];\
+    let enabled = true;\
+    let pureChinese = localStorage.getItem('py_sub_pure_zh') !== '0';\
+    let ratioScale = parseFloat(localStorage.getItem('py_sub_ratio_scale') || '1.0');\
+    if (!Number.isFinite(ratioScale) || ratioScale < 0.6 || ratioScale > 1.6) ratioScale = 1.0;\
+    let bottomOffset = parseFloat(localStorage.getItem('py_sub_bottom_offset') || '0.0');\
+    if (!Number.isFinite(bottomOffset) || bottomOffset < -0.02 || bottomOffset > 0.50) bottomOffset = 0.0;\
+    let presetIdx = parseInt(localStorage.getItem('py_sub_preset_idx') || '0', 10);\
+    if (!Number.isFinite(presetIdx) || presetIdx < 0 || presetIdx >= PRESETS.length) presetIdx = 0;\
+\
+    let lastCueIdx = -1;\
+    let lastShownZh = '';\
+    let lastShownEn = '';\
+    let boundVideo = null;\
+    let boundCcBtn = null;\
+    let autoClickingCc = false;\
+    let keepalivePort = null;\
+    let resizeObs = null;\
+    let measureCtx = null;\
+\
+    const capturedSubs = \{\};\
+    const doneVids = \{\};\
+    const sendingVids = \{\};\
+    const pendingPlayerResolvers = \{\};\
+\
+    function isAdPlaying() \{\
+        const player = document.getElementById('movie_player');\
+        return !!(player && (player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting')));\
+    \}\
+\
+    function setFixerActive(active) \{\
+        const show = !!(active && globalEnabled);\
+        const player = document.getElementById('movie_player');\
+        if (player) \{\
+            if (show) player.classList.add('ytcc-active');\
+            else player.classList.remove('ytcc-active');\
+        \}\
+        const bar = document.getElementById('py-sub-ctrl-bar');\
+        if (bar) bar.style.display = show ? 'flex' : 'none';\
+        const box = document.getElementById('py-bilingual-sub-box');\
+        if (!show && box) box.style.display = 'none';\
+    \}\
+\
+    function measureTextEst(text, px, fontStr, spacingEm) \{\
+        if (!measureCtx) measureCtx = document.createElement('canvas').getContext('2d');\
+        measureCtx.font = `$\{px\}px $\{fontStr\}`;\
+        return measureCtx.measureText(text).width + text.length * px * (spacingEm || 0);\
+    \}\
+\
+    function splitBalancedTwoLines(rawText, px, maxW, isCjk, fontStr, spacingEm) \{\
+        const text = (rawText || '').trim();\
+        const n = text.length;\
+        if (n < 6) return [text];\
+        const puncts = '\\uff0c\\u3002\\u3001\\uff1b\\uff1a\\uff01\\uff1f,.!?;: ';\
+        const noStartPunct = '\\uff0c\\u3002\\u3001\\uff1b\\uff1a\\uff01\\uff1f,.!?;:';\
+        let bestK = -1, bestScore = -1e18;\
+        for (let k = 3; k < n - 2; k++) \{\
+            if (!isCjk && text[k] !== ' ' && text[k - 1] !== ' ') continue;\
+            const l1 = text.slice(0, k).trim(), l2 = text.slice(k).trim();\
+            if (l1.length < 3 || l2.length < 3) continue;\
+            if (noStartPunct.indexOf(l2[0]) !== -1) continue;\
+            const w1 = measureTextEst(l1, px, fontStr, spacingEm);\
+            const w2 = measureTextEst(l2, px, fontStr, spacingEm);\
+            let score = -Math.abs(w1 - w2);\
+            if (w1 > maxW || w2 > maxW) score -= 10000 + Math.max(w1 - maxW, w2 - maxW) * 10;\
+            if (puncts.indexOf(text[k - 1]) !== -1) score += 220;\
+            if (score > bestScore) \{ bestScore = score; bestK = k; \}\
+        \}\
+        if (bestK === -1) return [text];\
+        return [text.slice(0, bestK).trim(), text.slice(bestK).trim()];\
+    \}\
+\
+    function fitElementIntoMaxWidth(el, startPx, minPx, maxW) \{\
+        let px = startPx;\
+        el.style.fontSize = `$\{px\}px`;\
+        let sw = el.scrollWidth;\
+        if (sw > maxW && sw > 0) \{\
+            px = Math.max(minPx, Math.floor(px * (maxW / sw)));\
+            el.style.fontSize = `$\{px\}px`;\
+            for (let step = 0; step < 5 && el.scrollWidth > maxW && px > minPx; step++) \{\
+                px -= 1;\
+                el.style.fontSize = `$\{px\}px`;\
+            \}\
+        \}\
+        return px;\
+    \}\
+\
+    function compactSubtitlePayload(rawText) \{\
+        const s = (rawText || '').trim();\
+        if (!s.startsWith('\{')) return rawText;\
+        try \{\
+            const obj = JSON.parse(s);\
+            if (!Array.isArray(obj.events)) return rawText;\
+            const slim = [];\
+            for (const ev of obj.events) \{\
+                if (!ev.segs || ev.tStartMs === undefined) continue;\
+                const segs = [];\
+                for (const sg of ev.segs) \{\
+                    if (!sg.utf8) continue;\
+                    segs.push(sg.tOffsetMs ? \{ utf8: sg.utf8, tOffsetMs: sg.tOffsetMs \} : \{ utf8: sg.utf8 \});\
+                \}\
+                if (segs.length) slim.push(\{ tStartMs: ev.tStartMs, dDurationMs: ev.dDurationMs || 0, segs \});\
+            \}\
+            return JSON.stringify(\{ events: slim \});\
+        \} catch (e) \{ return rawText; \}\
+    \}\
+\
+    function injectStyles() \{\
+        if (document.getElementById('py-sub-hide-native-css')) return;\
+        const style = document.createElement('style');\
+        style.id = 'py-sub-hide-native-css';\
+        style.textContent = `\
+            #movie_player.ytcc-active .ytp-caption-window-container,\
+            #movie_player.ytcc-active #ytp-caption-window-container,\
+            #movie_player.ytcc-active .caption-window \{\
+                opacity: 0 !important;\
+                pointer-events: none !important;\
+            \}\
+            #py-sub-ctrl-bar \{ opacity: 0.92; transition: opacity 0.2s ease; \}\
+            #movie_player.ytp-autohide #py-sub-ctrl-bar \{ opacity: 0 !important; \}\
+            #movie_player.ytp-autohide #py-sub-ctrl-bar:hover \{ opacity: 0.95 !important; \}\
+        `;\
+        (document.head || document.documentElement).appendChild(style);\
+    \}\
+\
+    function buildOutlineShadow(mode, px) \{\
+        const d = Math.max(1, Math.round(px * 0.04));\
+        if (mode === 'none') return '0 1px 2px rgba(0,0,0,0.6)';\
+        if (mode === 'soft') return '0 2px 6px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,0.9)';\
+        if (mode === 'medium') return `0 0 $\{d+2\}px rgba(0,0,0,0.95), 0 2px 4px rgba(0,0,0,0.95)`;\
+        if (mode === 'heavy') \{\
+            const h = d + 1;\
+            return `0 0 $\{h+2\}px #000, $\{h\}px $\{h\}px 2px #000, -$\{h\}px -$\{h\}px 2px #000, $\{h\}px -$\{h\}px 2px #000, -$\{h\}px $\{h\}px 2px #000, 0 $\{h\}px 4px #000`;\
+        \}\
+        return `0 0 $\{d+1\}px #000, $\{d\}px $\{d\}px 2px #000, -$\{d\}px -$\{d\}px 2px #000, $\{d\}px -$\{d\}px 2px #000, -$\{d\}px $\{d\}px 2px #000`;\
+    \}\
+\
+    function applyFontStyle(forceRelayout = true) \{\
+        const player = document.getElementById('movie_player');\
+        const box = document.getElementById('py-bilingual-sub-box');\
+        const zhEl = document.getElementById('py-sub-zh');\
+        const enEl = document.getElementById('py-sub-en');\
+        if (!player || !box || !zhEl || !enEl) return;\
+\
+        const p = PRESETS[presetIdx];\
+        const h = player.clientHeight || 480;\
+        const w = player.clientWidth || 854;\
+        const maxAllowedPx = Math.max(20, Math.round(h * 0.11));\
+        const basePx = Math.min(maxAllowedPx, Math.max(16, Math.round(h * p.scale * ratioScale)));\
+        const padX = (p.bg === 'transparent') ? 16 : 32;\
+        const maxW = Math.max(180, Math.round(w * 0.88) - padX);\
+        const bottomRatio = Math.max(0.015, Math.min(0.65, p.bottom + bottomOffset));\
+\
+        box.style.bottom = `$\{Math.max(8, Math.round(h * bottomRatio))\}px`;\
+        box.style.background = p.bg;\
+        box.style.padding = p.pad;\
+        box.style.borderRadius = p.radius;\
+        box.style.boxSizing = 'border-box';\
+        box.style.width = 'fit-content';\
+        box.style.maxWidth = '92%';\
+        box.style.textAlign = 'left';\
+\
+        zhEl.style.fontFamily = p.font;\
+        zhEl.style.fontWeight = p.weight;\
+        zhEl.style.color = p.color;\
+        zhEl.style.letterSpacing = p.spacing;\
+        zhEl.style.whiteSpace = 'pre';\
+        zhEl.style.textAlign = 'left';\
+\
+        const enFontStr = 'Arial, "Segoe UI", sans-serif';\
+        enEl.style.fontFamily = enFontStr;\
+        enEl.style.fontWeight = '400';\
+        enEl.style.color = p.enColor;\
+        enEl.style.whiteSpace = 'pre';\
+        enEl.style.textAlign = 'left';\
+        enEl.style.display = pureChinese ? 'none' : 'block';\
+\
+        const styleBtn = document.getElementById('py-sub-style-name');\
+        if (styleBtn) styleBtn.textContent = p.name;\
+\
+        if (!forceRelayout || !lastShownZh) \{\
+            zhEl.style.fontSize = `$\{basePx\}px`;\
+            zhEl.style.textShadow = buildOutlineShadow(p.outline, basePx);\
+            return;\
+        \}\
+\
+        const wasNone = (box.style.display === 'none');\
+        if (wasNone) \{ box.style.visibility = 'hidden'; box.style.display = 'block'; \}\
+\
+        const zhRaw = lastShownZh.trim();\
+        zhEl.textContent = zhRaw;\
+        zhEl.style.fontSize = `$\{basePx\}px`;\
+        const wZhReal = zhEl.scrollWidth;\
+        const minFitZhPx = Math.max(15, Math.round(basePx * 0.78));\
+        let finalZhPx = basePx;\
+\
+        if (wZhReal <= maxW) \{\
+            finalZhPx = basePx;\
+        \} else if (Math.floor(basePx * (maxW / wZhReal)) >= minFitZhPx) \{\
+            finalZhPx = fitElementIntoMaxWidth(zhEl, basePx, minFitZhPx, maxW);\
+        \} else \{\
+            const spacingRatio = parseFloat(p.spacing) || 0;\
+            const zhLines = splitBalancedTwoLines(zhRaw, basePx, maxW, true, `$\{p.weight\} $\{p.font\}`, spacingRatio);\
+            zhEl.textContent = zhLines.join('\\n');\
+            finalZhPx = fitElementIntoMaxWidth(zhEl, basePx, 15, maxW);\
+        \}\
+        zhEl.style.textShadow = buildOutlineShadow(p.outline, finalZhPx);\
+\
+        if (!pureChinese && lastShownEn) \{\
+            const zhRenderedW = Math.max(60, zhEl.scrollWidth);\
+            const enRaw = lastShownEn.trim();\
+            const fixedEnPx = Math.max(12, Math.round(basePx * OPTIMAL_EN_ZH_RATIO));\
+            enEl.textContent = enRaw;\
+            enEl.style.fontSize = `$\{fixedEnPx\}px`;\
+            const wEnReal = enEl.scrollWidth;\
+            let finalEnPx = fixedEnPx;\
+            if (wEnReal > maxW || (wEnReal > zhRenderedW * 1.35 && enRaw.length > 36)) \{\
+                const targetWrapW = Math.min(maxW, Math.max(zhRenderedW * 1.15, wEnReal * 0.54));\
+                const enLines = splitBalancedTwoLines(enRaw, fixedEnPx, targetWrapW, false, enFontStr, 0);\
+                enEl.textContent = enLines.join('\\n');\
+                finalEnPx = fitElementIntoMaxWidth(enEl, fixedEnPx, 12, maxW);\
+            \}\
+            enEl.style.textShadow = buildOutlineShadow(p.outline === 'none' ? 'none' : 'soft', finalEnPx);\
+        \}\
+\
+        if (wasNone) \{ box.style.display = 'none'; box.style.visibility = 'visible'; \}\
+    \}\
+\
+    function cyclePreset(delta) \{\
+        if (!videoIsEligible || !globalEnabled) return;\
+        presetIdx = (presetIdx + delta + PRESETS.length) % PRESETS.length;\
+        localStorage.setItem('py_sub_preset_idx', String(presetIdx));\
+        applyFontStyle(true);\
+    \}\
+\
+    function adjustScale(delta) \{\
+        if (!videoIsEligible || !globalEnabled) return;\
+        ratioScale = Math.min(1.6, Math.max(0.6, +(ratioScale + delta).toFixed(2)));\
+        localStorage.setItem('py_sub_ratio_scale', String(ratioScale));\
+        applyFontStyle(true);\
+    \}\
+\
+    function adjustBottom(delta) \{\
+        if (!videoIsEligible || !globalEnabled) return;\
+        bottomOffset = Math.min(0.50, Math.max(-0.02, +(bottomOffset + delta).toFixed(2)));\
+        localStorage.setItem('py_sub_bottom_offset', String(bottomOffset));\
+        applyFontStyle(false);\
+    \}\
+\
+    function getVideoId() \{\
+        return location.pathname === '/watch' ? new URLSearchParams(location.search).get('v') : null;\
+    \}\
+\
+    function syncCcButtonBinding() \{\
+        const ccBtn = document.querySelector('.ytp-subtitles-button');\
+        if (!ccBtn || ccBtn === boundCcBtn) return;\
+        boundCcBtn = ccBtn;\
+        ccBtn.addEventListener('click', () => \{\
+            if (!videoIsEligible || !globalEnabled || autoClickingCc || isAdPlaying()) return;\
+            setTimeout(() => \{\
+                if (cues.length === 0) return;\
+                const pressed = ccBtn.getAttribute('aria-pressed') === 'true';\
+                enabled = pressed;\
+                const btn = document.getElementById('py-sub-toggle-btn');\
+                const box = document.getElementById('py-bilingual-sub-box');\
+                if (btn) btn.textContent = enabled ? 'Sub: ON' : 'Sub: OFF';\
+                if (!enabled && box) box.style.display = 'none';\
+                lastCueIdx = -1;\
+                renderCueAtCurrentTime();\
+            \}, 60);\
+        \});\
+    \}\
+\
+    function toggleSubEnabled() \{\
+        if (!videoIsEligible || !globalEnabled) return;\
+        const ccBtn = document.querySelector('.ytp-subtitles-button');\
+        const btn = document.getElementById('py-sub-toggle-btn');\
+        const box = document.getElementById('py-bilingual-sub-box');\
+        if (cues.length === 0) \{\
+            if (!isAdPlaying() && ccBtn) ccBtn.click();\
+            return;\
+        \}\
+        enabled = !enabled;\
+        if (btn) btn.textContent = enabled ? 'Sub: ON' : 'Sub: OFF';\
+        if (ccBtn && !isAdPlaying()) \{\
+            const pressed = ccBtn.getAttribute('aria-pressed') === 'true';\
+            if (pressed !== enabled) \{\
+                autoClickingCc = true;\
+                ccBtn.click();\
+                setTimeout(() => \{ autoClickingCc = false; \}, 100);\
+            \}\
+        \}\
+        if (!enabled && box) box.style.display = 'none';\
+        lastCueIdx = -1;\
+        renderCueAtCurrentTime();\
+    \}\
+\
+    function ensureOverlay() \{\
+        injectStyles();\
+        syncCcButtonBinding();\
+        const player = document.getElementById('movie_player');\
+        if (!player) return null;\
+\
+        let box = document.getElementById('py-bilingual-sub-box');\
+        if (!box) \{\
+            box = document.createElement('div');\
+            box.id = 'py-bilingual-sub-box';\
+            Object.assign(box.style, \{\
+                position: 'absolute', bottom: '24px', left: '50%', transform: 'translateX(-50%)',\
+                zIndex: '60', pointerEvents: 'none', textAlign: 'left',\
+                lineHeight: '1.28', display: 'none', boxSizing: 'border-box',\
+            \});\
+            const zhEl = document.createElement('div'); zhEl.id = 'py-sub-zh';\
+            const enEl = document.createElement('div'); enEl.id = 'py-sub-en'; enEl.style.marginTop = '3px';\
+            box.appendChild(zhEl); box.appendChild(enEl);\
+            player.appendChild(box);\
+            applyFontStyle(false);\
+            if (!resizeObs && typeof ResizeObserver !== 'undefined') \{\
+                resizeObs = new ResizeObserver(() => applyFontStyle(true));\
+                resizeObs.observe(player);\
+            \}\
+        \}\
+\
+        let bar = document.getElementById('py-sub-ctrl-bar');\
+        if (!bar) \{\
+            bar = document.createElement('div');\
+            bar.id = 'py-sub-ctrl-bar';\
+            Object.assign(bar.style, \{\
+                position: 'absolute', top: '14px', right: '14px', zIndex: '61',\
+                display: 'none', gap: '3px', alignItems: 'center',\
+            \});\
+            const mkBtn = (text, title, fixedW) => \{\
+                const b = document.createElement('button');\
+                b.textContent = text;\
+                if (title) b.title = title;\
+                Object.assign(b.style, \{\
+                    padding: '4px 7px', fontSize: '12px', borderRadius: '4px',\
+                    border: '1px solid rgba(255,255,255,0.28)', background: 'rgba(0,0,0,0.62)',\
+                    color: '#fff', cursor: 'pointer', lineHeight: '1.1',\
+                    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',\
+                    textAlign: 'center',\
+                \});\
+                if (fixedW) b.style.minWidth = fixedW;\
+                return b;\
+            \};\
+            const btn = mkBtn('Sub: Init', '\\u5f00\\u5173\\u5b57\\u5e55 (Alt+S)');\
+            btn.id = 'py-sub-toggle-btn';\
+            btn.onclick = (e) => \{ e.stopPropagation(); toggleSubEnabled(); \};\
+\
+            const btnPosUp = mkBtn('\\u2191', '\\u5b57\\u5e55\\u4e0a\\u79fb (Alt+Up)', '24px');\
+            btnPosUp.onclick = (e) => \{ e.stopPropagation(); adjustBottom(0.02); \};\
+\
+            const btnPosDown = mkBtn('\\u2193', '\\u5b57\\u5e55\\u4e0b\\u79fb (Alt+Down)', '24px');\
+            btnPosDown.onclick = (e) => \{ e.stopPropagation(); adjustBottom(-0.02); \};\
+\
+            const btnStyleName = mkBtn(PRESETS[presetIdx].name, '\\u5207\\u6362\\u5b57\\u5e55\\u6837\\u5f0f (Alt+P)');\
+            btnStyleName.id = 'py-sub-style-name';\
+            btnStyleName.onclick = (e) => \{ e.stopPropagation(); cyclePreset(1); \};\
+\
+            const btnMinus = mkBtn('A-', '\\u7f29\\u5c0f\\u5b57\\u5e55 (Alt+[)');\
+            btnMinus.onclick = (e) => \{ e.stopPropagation(); adjustScale(-0.1); \};\
+            const btnPlus = mkBtn('A+', '\\u653e\\u5927\\u5b57\\u5e55 (Alt+])');\
+            btnPlus.onclick = (e) => \{ e.stopPropagation(); adjustScale(0.1); \};\
+            const btnLang = mkBtn(pureChinese ? 'CN' : 'CN+EN', '\\u7eaf\\u4e2d\\u6587/\\u53cc\\u8bed\\u5207\\u6362 (Alt+T)');\
+            btnLang.id = 'py-sub-lang-btn';\
+            btnLang.onclick = (e) => \{\
+                e.stopPropagation();\
+                pureChinese = !pureChinese;\
+                localStorage.setItem('py_sub_pure_zh', pureChinese ? '1' : '0');\
+                btnLang.textContent = pureChinese ? 'CN' : 'CN+EN';\
+                applyFontStyle(true);\
+            \};\
+            bar.appendChild(btn); bar.appendChild(btnPosUp); bar.appendChild(btnPosDown);\
+            bar.appendChild(btnStyleName); bar.appendChild(btnMinus); bar.appendChild(btnPlus); bar.appendChild(btnLang);\
+            player.appendChild(bar);\
+        \}\
+        return \{ box, btn: document.getElementById('py-sub-toggle-btn') \};\
+    \}\
+\
+    function findCueIndex(ms) \{\
+        let lo = 0, hi = cues.length - 1;\
+        while (lo <= hi) \{\
+            const mid = (lo + hi) >> 1;\
+            if (ms < cues[mid].start_ms) hi = mid - 1;\
+            else if (ms > cues[mid].end_ms) lo = mid + 1;\
+            else return mid;\
+        \}\
+        return -1;\
+    \}\
+\
+    function renderCueAtCurrentTime() \{\
+        const box = document.getElementById('py-bilingual-sub-box');\
+        if (!box) return;\
+        if (!globalEnabled || !videoIsEligible || !enabled || cues.length === 0 || isAdPlaying()) \{\
+            if (box.style.display !== 'none') \{\
+                box.style.display = 'none'; lastCueIdx = -1; lastShownZh = ''; lastShownEn = '';\
+            \}\
+            return;\
+        \}\
+        const video = boundVideo || document.querySelector('video.html5-main-video');\
+        if (!video) return;\
+        const idx = findCueIndex(video.currentTime * 1000);\
+        if (idx === -1) \{\
+            if (lastCueIdx !== -1) \{ box.style.display = 'none'; lastCueIdx = -1; lastShownZh = ''; lastShownEn = ''; \}\
+            return;\
+        \}\
+        const rawZh = cues[idx].zh || cues[idx].en || '';\
+        const rawEn = cues[idx].en || '';\
+        if (idx === lastCueIdx && rawZh === lastShownZh && rawEn === lastShownEn) return;\
+        lastCueIdx = idx; lastShownZh = rawZh; lastShownEn = rawEn;\
+        applyFontStyle(true);\
+        box.style.display = 'block';\
+    \}\
+\
+    function bindVideoEvents() \{\
+        const video = document.querySelector('video.html5-main-video');\
+        if (!video || video === boundVideo) return;\
+        if (boundVideo) \{\
+            boundVideo.removeEventListener('timeupdate', renderCueAtCurrentTime);\
+            boundVideo.removeEventListener('seeked', renderCueAtCurrentTime);\
+        \}\
+        boundVideo = video;\
+        video.addEventListener('timeupdate', renderCueAtCurrentTime);\
+        video.addEventListener('seeked', renderCueAtCurrentTime);\
+    \}\
+\
+    function closeKeepalive() \{\
+        if (keepalivePort) \{\
+            try \{ keepalivePort.disconnect(); \} catch (e) \{\}\
+            keepalivePort = null;\
+        \}\
+    \}\
+\
+    function openKeepalive(vid) \{\
+        closeKeepalive();\
+        try \{\
+            keepalivePort = chrome.runtime.connect(\{ name: `ytcc_$\{vid\}` \});\
+            keepalivePort.onMessage.addListener((msg) => \{\
+                if (msg && msg.type === 'PROGRESS' && msg.payload) \{\
+                    applyServerPayload(vid, msg.payload);\
+                \}\
+            \});\
+        \} catch (e) \{\}\
+    \}\
+\
+    function applyServerPayload(vid, data) \{\
+        if (vid !== currentVid || !videoIsEligible) return;\
+        cues = data.cues || [];\
+        const ui = ensureOverlay();\
+        if (data.status === 'done') \{\
+            doneVids[vid] = true;\
+            closeKeepalive();\
+            if (ui) ui.btn.textContent = enabled ? 'Sub: ON' : 'Sub: OFF';\
+        \} else \{\
+            if (ui) ui.btn.textContent = enabled ? `Sub: $\{data.done || 0\}/$\{data.total || cues.length\}` : 'Sub: OFF';\
+        \}\
+        bindVideoEvents();\
+        renderCueAtCurrentTime();\
+    \}\
+\
+    async function sendRawSubToBg(vid, rawSub) \{\
+        if (!vid || !rawSub || !videoIsEligible || !globalEnabled || doneVids[vid] || sendingVids[vid]) return;\
+        sendingVids[vid] = true;\
+        const ui = ensureOverlay();\
+        if (ui && vid === currentVid) ui.btn.textContent = 'Sub: Starting...';\
+        openKeepalive(vid);\
+        try \{\
+            const video = document.querySelector('video.html5-main-video');\
+            const curMs = (video && !isAdPlaying()) ? Math.round(video.currentTime * 1000) : 0;\
+            const compactSub = compactSubtitlePayload(rawSub);\
+            const resp = await chrome.runtime.sendMessage(\{ type: 'START_SUBS', vid, rawSub: compactSub, currentMs: curMs \});\
+            if (vid !== currentVid) return;\
+            if (!resp || !resp.ok || !resp.data) \{\
+                if (ui) ui.btn.textContent = 'Sub: Failed';\
+                closeKeepalive();\
+                return;\
+            \}\
+            applyServerPayload(vid, resp.data);\
+        \} catch (err) \{\
+            if (vid === currentVid && ui) ui.btn.textContent = 'Sub: Error';\
+            closeKeepalive();\
+        \} finally \{\
+            sendingVids[vid] = false;\
+        \}\
+    \}\
+\
+    function requestPlayerTracks(vid) \{\
+        return new Promise((resolve) => \{\
+            const timer = setTimeout(() => \{ delete pendingPlayerResolvers[vid]; resolve(null); \}, 1200);\
+            pendingPlayerResolvers[vid] = (tracks) => \{ clearTimeout(timer); resolve(tracks); \};\
+            window.postMessage(\{ source: 'YTCC_FIXER_95_CONTENT', type: 'REQ_PLAYER', vid \}, '*');\
+        \});\
+    \}\
+\
+    window.addEventListener('message', (e) => \{\
+        if (e.source !== window || !e.data || e.data.source !== 'YTCC_FIXER_95_HOOK') return;\
+        if (e.data.type === 'PLAYER_RESP') \{\
+            const fn = pendingPlayerResolvers[e.data.vid];\
+            if (fn) \{ delete pendingPlayerResolvers[e.data.vid]; fn(e.data.tracks); \}\
+        \} else if (e.data.type === 'TIMEDTEXT') \{\
+            if (isAdPlaying()) return;\
+            try \{\
+                const u = new URL(e.data.url);\
+                const urlVid = u.searchParams.get('v');\
+                const pageVid = getVideoId();\
+                if (urlVid && pageVid && urlVid !== pageVid) return;\
+                const vid = urlVid || pageVid;\
+                if (!vid) return;\
+                capturedSubs[vid] = e.data.text;\
+                if (vid === currentVid && videoIsEligible && globalEnabled && !doneVids[vid]) \{\
+                    sendRawSubToBg(vid, e.data.text);\
+                \}\
+            \} catch (err) \{\}\
+        \}\
+    \});\
+\
+    async function resolvePlayerEligibility(vid) \{\
+        for (let i = 0; i < 6; i++) \{\
+            const tracks = await requestPlayerTracks(vid);\
+            if (Array.isArray(tracks) && tracks.length > 0) \{\
+                return SubtitleCore.inspectVideoTrackEligibility(tracks);\
+            \}\
+            await new Promise(r => setTimeout(r, 400));\
+        \}\
+        return \{ eligible: false, track: null \};\
+    \}\
+\
+    async function fetchTrackDirect(track) \{\
+        if (!track || !track.baseUrl) return null;\
+        const u = new URL(track.baseUrl);\
+        u.searchParams.set('fmt', 'json3'); u.searchParams.delete('tlang');\
+        const resp = await fetch(u.toString(), \{ credentials: 'include' \});\
+        if (!resp.ok) return null;\
+        const text = await resp.text();\
+        return (text && text.trim().length > 20) ? text : null;\
+    \}\
+\
+    async function loadSubtitlesForCurrentVideo(retryCount = 0) \{\
+        const vid = getVideoId();\
+        if (!vid) \{ videoIsEligible = false; setFixerActive(false); closeKeepalive(); return; \}\
+        if (!document.getElementById('movie_player')) \{\
+            if (retryCount < 8) setTimeout(() => loadSubtitlesForCurrentVideo(retryCount + 1), 500);\
+            return;\
+        \}\
+        if (vid === currentVid) return;\
+        currentVid = vid; videoIsEligible = false; cues = []; lastCueIdx = -1; lastShownZh = ''; lastShownEn = '';\
+        closeKeepalive();\
+\
+        const st = await chrome.storage.local.get(['ccfixer_enabled']);\
+        globalEnabled = st.ccfixer_enabled !== false;\
+\
+        const ui = ensureOverlay();\
+        setFixerActive(false);\
+\
+        const info = await resolvePlayerEligibility(vid);\
+        if (vid !== currentVid) return;\
+        if (!info.eligible) \{\
+            videoIsEligible = false;\
+            setFixerActive(false);\
+            return;\
+        \}\
+\
+        videoIsEligible = true;\
+        setFixerActive(true);\
+        bindVideoEvents();\
+        if (!globalEnabled) return;\
+        if (ui) \{ ui.box.style.display = 'none'; ui.btn.textContent = 'Sub: Checking...'; \}\
+\
+        try \{\
+            chrome.runtime.sendMessage(\{ type: 'PING', vid \}).catch(() => \{\});\
+            const cResp = await chrome.runtime.sendMessage(\{ type: 'CHECK_CACHE', vid \});\
+            if (vid !== currentVid) return;\
+            if (cResp && cResp.ok && cResp.data) \{\
+                applyServerPayload(vid, cResp.data);\
+                return;\
+            \}\
+            if (capturedSubs[vid]) \{ await sendRawSubToBg(vid, capturedSubs[vid]); return; \}\
+            const directRaw = await fetchTrackDirect(info.track);\
+            if (vid !== currentVid || doneVids[vid]) return;\
+            if (directRaw) \{\
+                await sendRawSubToBg(vid, directRaw);\
+            \} else if (!isAdPlaying()) \{\
+                const ccBtn = document.querySelector('.ytp-subtitles-button');\
+                if (ccBtn && ccBtn.getAttribute('aria-pressed') === 'false') \{\
+                    autoClickingCc = true;\
+                    ccBtn.click();\
+                    setTimeout(() => \{ autoClickingCc = false; \}, 100);\
+                    if (ui) ui.btn.textContent = 'Sub: Fetching...';\
+                \} else if (ui) \{\
+                    ui.btn.textContent = 'Sub: Turn ON CC';\
+                \}\
+            \}\
+        \} catch (err) \{\
+            if (vid === currentVid && ui) ui.btn.textContent = 'Sub: Error';\
+        \}\
+    \}\
+\
+    chrome.storage.onChanged.addListener((changes) => \{\
+        if (changes.ccfixer_enabled) \{\
+            globalEnabled = changes.ccfixer_enabled.newValue !== false;\
+            setFixerActive(videoIsEligible);\
+            if (globalEnabled && videoIsEligible && cues.length === 0) \{\
+                const vid = currentVid; currentVid = null;\
+                if (vid) loadSubtitlesForCurrentVideo(0);\
+            \} else \{\
+                renderCueAtCurrentTime();\
+            \}\
+        \}\
+    \});\
+\
+    window.addEventListener('keydown', (e) => \{\
+        if (!globalEnabled || !videoIsEligible || !e.altKey || e.ctrlKey || e.metaKey) return;\
+        const tag = (e.target && e.target.tagName) || '';\
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;\
+        const k = e.key.toLowerCase();\
+        if (k === 's') \{ e.preventDefault(); toggleSubEnabled(); \}\
+        else if (k === 'p') \{ e.preventDefault(); cyclePreset(1); \}\
+        else if (k === '[') \{ e.preventDefault(); adjustScale(-0.1); \}\
+        else if (k === ']') \{ e.preventDefault(); adjustScale(0.1); \}\
+        else if (e.key === 'ArrowUp') \{ e.preventDefault(); adjustBottom(0.02); \}\
+        else if (e.key === 'ArrowDown') \{ e.preventDefault(); adjustBottom(-0.02); \}\
+        else if (k === 't') \{\
+            e.preventDefault();\
+            const lb = document.getElementById('py-sub-lang-btn');\
+            if (lb) lb.click();\
+        \}\
+    \});\
+\
+    window.addEventListener('yt-navigate-finish', () => setTimeout(() => loadSubtitlesForCurrentVideo(0), 350));\
+    if (document.readyState === 'loading') \{\
+        document.addEventListener('DOMContentLoaded', () => setTimeout(() => loadSubtitlesForCurrentVideo(0), 600));\
+    \} else \{\
+        setTimeout(() => loadSubtitlesForCurrentVideo(0), 600);\
+    \}\
+\})();\
+EOF\
+\
+cat <<'EOF' > "$EXT/popup.html"\
+<!doctype html>\
+<html>\
+<head>\
+<meta charset="utf-8">\
+<title>YouTube CC Fixer 95</title>\
+<style>\
+  body \{\
+    width: 380px; margin: 0; padding: 6px;\
+    background: #C0C0C0; font-family: "Microsoft YaHei", "PingFang SC", Tahoma, sans-serif;\
+    user-select: none;\
+  \}\
+  .outer \{\
+    border: 2px solid; border-color: #FFF #404040 #404040 #FFF;\
+    padding: 8px; background: #C0C0C0;\
+  \}\
+  .header \{\
+    background: #000080; color: #FFF; padding: 5px 8px;\
+    display: flex; align-items: center; gap: 8px;\
+    font-weight: bold; font-size: 13px; margin-bottom: 8px;\
+    border: 1px inset #808080;\
+  \}\
+  .btn-row \{ display: flex; gap: 6px; margin-bottom: 8px; \}\
+  button \{\
+    background: #C0C0C0; border: 2px solid; border-color: #FFF #404040 #404040 #FFF;\
+    padding: 5px 8px; font-size: 12px; font-weight: bold; cursor: pointer;\
+    font-family: "Microsoft YaHei", "PingFang SC", sans-serif;\
+  \}\
+  button:active \{ border-color: #404040 #FFF #FFF #404040; \}\
+  #btn-toggle \{ flex: 1.5; \}\
+  #btn-export, #btn-clear \{ flex: 1; \}\
+  .status \{\
+    background: #000; color: #00FF66; font-family: Menlo, Consolas, monospace;\
+    font-size: 11px; font-weight: bold; padding: 4px 6px;\
+    border: 2px inset #808080; margin-bottom: 6px;\
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;\
+  \}\
+  .lbl \{ font-size: 11px; margin-bottom: 3px; color: #222; \}\
+  #log-box \{\
+    background: #0A0A0A; color: #00FF66; font-family: Menlo, Consolas, monospace;\
+    font-size: 11px; height: 175px; overflow-y: auto; padding: 6px;\
+    border: 2px inset #808080; white-space: pre-wrap; word-break: break-all;\
+    user-select: text;\
+  \}\
+</style>\
+</head>\
+<body>\
+  <div class="outer">\
+    <div class="header">\
+      <img src="icons/icon32.png" width="20" height="20" alt="icon">\
+      <span>YouTube CC Fixer 95 v6.1</span>\
+    </div>\
+    <div class="btn-row">\
+      <button id="btn-toggle">\\u5f00\\u5173\\uff1a\\u52a0\\u8f7d\\u4e2d...</button>\
+      <button id="btn-export">\\u5bfc\\u51fa .SRT</button>\
+      <button id="btn-clear">\\u6e05\\u7a7a\\u7f13\\u5b58</button>\
+    </div>\
+    <div class="status" id="status-bar">STATUS: INIT</div>\
+    <div class="lbl">\\u5b9e\\u65f6\\u8fd0\\u884c\\u65e5\\u5fd7 (Hysteria 95 Style):</div>\
+    <div id="log-box"></div>\
+  </div>\
+  <script src="popup.js"></script>\
+</body>\
+</html>\
+EOF\
+\
+cat <<'EOF' > "$EXT/popup.js"\
+'use strict';\
+\
+let activeVid = '';\
+\
+function renderLogs(logs) \{\
+    const box = document.getElementById('log-box');\
+    if (!box) return;\
+    box.textContent = (logs || []).join('\\n');\
+    box.scrollTop = box.scrollHeight;\
+\}\
+\
+function updateUiState(state) \{\
+    if (!state || !state.ok) return;\
+    if (!activeVid && state.lastVid) activeVid = state.lastVid;\
+    const btn = document.getElementById('btn-toggle');\
+    const st = document.getElementById('status-bar');\
+    if (state.enabled) \{\
+        btn.textContent = '\\u5f00\\u5173\\uff1a\\u5df2\\u542f\\u7528 [ON]';\
+        btn.style.color = '#006600';\
+        st.textContent = `STATUS: v$\{state.version\} ON | Cached: $\{state.cachedCount\} videos`;\
+    \} else \{\
+        btn.textContent = '\\u5f00\\u5173\\uff1a\\u5df2\\u505c\\u7528 [OFF]';\
+        btn.style.color = '#800000';\
+        st.textContent = `STATUS: v$\{state.version\} OFF | Cached: $\{state.cachedCount\} videos`;\
+    \}\
+    renderLogs(state.logs);\
+\}\
+\
+async function refreshState() \{\
+    try \{\
+        const tabs = await chrome.tabs.query(\{ active: true, currentWindow: true \});\
+        if (tabs[0] && tabs[0].url && tabs[0].url.includes('youtube.com/watch')) \{\
+            const v = new URL(tabs[0].url).searchParams.get('v');\
+            if (v) activeVid = v;\
+        \}\
+    \} catch (e) \{\}\
+    const state = await chrome.runtime.sendMessage(\{ type: 'GET_STATE' \});\
+    updateUiState(state);\
+\}\
+\
+document.getElementById('btn-toggle').addEventListener('click', async () => \{\
+    const state = await chrome.runtime.sendMessage(\{ type: 'GET_STATE' \});\
+    await chrome.runtime.sendMessage(\{ type: 'SET_ENABLED', enabled: !state.enabled \});\
+    await refreshState();\
+\});\
+\
+document.getElementById('btn-export').addEventListener('click', async () => \{\
+    const resp = await chrome.runtime.sendMessage(\{ type: 'EXPORT_SRT', vid: activeVid \});\
+    if (!resp || !resp.ok) \{\
+        document.getElementById('status-bar').textContent = 'WARN: ' + ((resp && resp.error) || 'No cached video');\
+        return;\
+    \}\
+    const blob = new Blob([resp.srt], \{ type: 'text/plain;charset=utf-8' \});\
+    const url = URL.createObjectURL(blob);\
+    const a = document.createElement('a');\
+    a.href = url;\
+    a.download = `$\{resp.vid\}.srt`;\
+    a.click();\
+    setTimeout(() => URL.revokeObjectURL(url), 1000);\
+\});\
+\
+document.getElementById('btn-clear').addEventListener('click', async () => \{\
+    await chrome.runtime.sendMessage(\{ type: 'CLEAR_CACHE' \});\
+    await refreshState();\
+\});\
+\
+chrome.runtime.onMessage.addListener((msg) => \{\
+    if (msg && msg.type === 'LOG_UPDATE') \{\
+        if (msg.lastVid && !activeVid) activeVid = msg.lastVid;\
+        renderLogs(msg.logs);\
+    \}\
+\});\
+\
+refreshState();\
+EOF\
+\
+cat <<'EOF' > "$EXT/make_assets.py"\
+import json, struct, zipfile, zlib\
+from pathlib import Path\
+\
+BASE = Path(__file__).resolve().parent\
+ICONS_DIR = BASE / "icons"\
+ICONS_DIR.mkdir(exist_ok=True)\
+\
+\
+def make_png_rgba(size: int) -> bytes:\
+    W = 32\
+    grid = [[(0, 0, 128, 255) for _ in range(W)] for _ in range(W)]\
+    for x in range(W):\
+        grid[0][x] = grid[1][x] = (223, 223, 223, 255)\
+        grid[W - 1][x] = grid[W - 2][x] = (64, 64, 64, 255)\
+    for y in range(W):\
+        grid[y][0] = grid[y][1] = (223, 223, 223, 255)\
+        grid[y][W - 1] = grid[y][W - 2] = (64, 64, 64, 255)\
+    for r, row in enumerate(["01110001110", "10001010001", "10000010000", "10000010000", "10001010001", "01110001110"]):\
+        for c, ch in enumerate(row):\
+            if ch == "1":\
+                grid[5 + r][5 + c] = (255, 255, 255, 255)\
+    for r, row in enumerate(["00100", "00010", "11111", "00010", "00100"]):\
+        for c, ch in enumerate(row):\
+            if ch == "1":\
+                grid[6 + r][20 + c] = (0, 255, 255, 255)\
+    zh_mask = [\
+        "000001100000", "000001100000", "011111111110", "011001100110",\
+        "011001100110", "011001100110", "011111111110", "000001100000",\
+        "000001100000", "000001100000", "000001100000",\
+    ]\
+    for r, row in enumerate(zh_mask):\
+        for c, ch in enumerate(row):\
+            if ch == "1":\
+                grid[15 + r][10 + c] = (255, 224, 102, 255)\
+\
+    raw_rows = bytearray()\
+    for y in range(size):\
+        raw_rows.append(0)\
+        sy = min(W - 1, (y * W) // size)\
+        for x in range(size):\
+            sx = min(W - 1, (x * W) // size)\
+            r, g, b, a = grid[sy][sx]\
+            raw_rows.extend((r, g, b, a))\
+\
+    def chunk(tag: bytes, data: bytes) -> bytes:\
+        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)\
+\
+    ihdr = struct.pack("!IIBBBBB", size, size, 8, 6, 0, 0, 0)\
+    idat = zlib.compress(bytes(raw_rows), 9)\
+    return b"\\x89PNG\\r\\n\\x1a\\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")\
+\
+\
+def main() -> None:\
+    for sz in (16, 32, 48, 128):\
+        (ICONS_DIR / f"icon\{sz\}.png").write_bytes(make_png_rgba(sz))\
+\
+    manifest = json.loads((BASE / "manifest.json").read_text(encoding="utf-8"))\
+    assert manifest["manifest_version"] == 3\
+    ver = manifest["version"]\
+\
+    zip_path = BASE.parent / f"YouTube-CC-Fixer-95-v\{ver\}.zip"\
+    include_files = [\
+        "manifest.json",\
+        "subtitle_core.js",\
+        "hook.js",\
+        "background.js",\
+        "content.js",\
+        "popup.html",\
+        "popup.js",\
+        "icons/icon16.png",\
+        "icons/icon32.png",\
+        "icons/icon48.png",\
+        "icons/icon128.png",\
+    ]\
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:\
+        for rel in include_files:\
+            p = BASE / rel\
+            assert p.exists(), f"Missing extension file: \{rel\}"\
+            zf.write(p, rel)\
+    print(f"Icons & store-ready ZIP built cleanly: \{zip_path\}")\
+\
+\
+if __name__ == "__main__":\
+    main()\
+EOF\
+\
+echo "Deployed v6.1 cleanly to: $EXT"\
+ls -lh "$EXT"}
