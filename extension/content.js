@@ -195,6 +195,8 @@
 
         const styleBtn = document.getElementById('py-sub-style-name');
         if (styleBtn) styleBtn.textContent = p.name;
+        const langBtn = document.getElementById('py-sub-lang-btn');
+        if (langBtn) langBtn.textContent = pureChinese ? 'CN' : 'CN+EN';
 
         if (!forceRelayout || !lastShownZh) {
             zhEl.style.fontSize = `${basePx}px`;
@@ -490,12 +492,14 @@
             if (vid !== currentVid) return;
             if (!resp || !resp.ok || !resp.data) {
                 if (ui) ui.btn.textContent = 'Sub: Failed';
+                chrome.runtime.sendMessage({ type: 'REPORT_FAILURE', vid, reason: (resp && resp.error) || 'Empty response from background' }).catch(() => {});
                 closeKeepalive();
                 return;
             }
             applyServerPayload(vid, resp.data);
         } catch (err) {
             if (vid === currentVid && ui) ui.btn.textContent = 'Sub: Error';
+            chrome.runtime.sendMessage({ type: 'REPORT_FAILURE', vid, reason: (err && err.message) || 'sendRawSubToBg exception' }).catch(() => {});
             closeKeepalive();
         } finally {
             sendingVids[vid] = false;
@@ -610,7 +614,49 @@
             }
         } catch (err) {
             if (vid === currentVid && ui) ui.btn.textContent = 'Sub: Error';
+            chrome.runtime.sendMessage({ type: 'REPORT_FAILURE', vid, reason: (err && err.message) || 'loadSubtitles exception' }).catch(() => {});
         }
+    }
+
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+        chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+            if (!msg || !msg.type) return;
+            if (msg.type === 'GET_SUB_PREFS') {
+                sendResponse({
+                    ok: true,
+                    eligible: videoIsEligible,
+                    pureChinese,
+                    presetIdx,
+                    presetName: PRESETS[presetIdx].name,
+                    ratioScale
+                });
+                return true;
+            }
+            if (msg.type === 'SET_SUB_PREFS') {
+                if (typeof msg.pureChinese === 'boolean') {
+                    pureChinese = msg.pureChinese;
+                    localStorage.setItem('py_sub_pure_zh', pureChinese ? '1' : '0');
+                }
+                if (typeof msg.presetDelta === 'number') {
+                    presetIdx = (presetIdx + msg.presetDelta + PRESETS.length) % PRESETS.length;
+                    localStorage.setItem('py_sub_preset_idx', String(presetIdx));
+                }
+                if (typeof msg.scaleDelta === 'number') {
+                    ratioScale = Math.min(1.6, Math.max(0.6, +(ratioScale + msg.scaleDelta).toFixed(2)));
+                    localStorage.setItem('py_sub_ratio_scale', String(ratioScale));
+                }
+                applyFontStyle(true);
+                sendResponse({
+                    ok: true,
+                    eligible: videoIsEligible,
+                    pureChinese,
+                    presetIdx,
+                    presetName: PRESETS[presetIdx].name,
+                    ratioScale
+                });
+                return true;
+            }
+        });
     }
 
     chrome.storage.onChanged.addListener((changes) => {

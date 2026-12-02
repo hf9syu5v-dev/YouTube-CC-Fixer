@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "YouTube CC Fixer 95",
-  "version": "6.1",
-  "description": "Stabilize YouTube English CC -> Chinese subtitles with native timing, 8 classic fansub styles, and Win95 control panel.",
+  "version": "6.2",
+  "description": "Stabilize YouTube English CC -> Chinese subtitles with native timing, 8 classic fansub styles, and Hysteria95 Win95 control panel.",
   "permissions": ["storage", "tabs"],
   "host_permissions": [
     "https://www.youtube.com/*",
@@ -16,7 +16,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "YouTube CC Fixer 95 v6.1",
+    "default_title": "YouTube CC Fixer 95 v6.2",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
