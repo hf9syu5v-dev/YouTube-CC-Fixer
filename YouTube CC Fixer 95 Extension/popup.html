@@ -1,0 +1,279 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>YouTube CC Fixer 95</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    width: 372px;
+    margin: 0;
+    padding: 4px;
+    background: #DFDCD2;
+    font-family: "Microsoft YaHei", "PingFang SC", Tahoma, sans-serif;
+    color: #1A1A1A;
+    user-select: none;
+  }
+  body.expanded {
+    width: 530px;
+  }
+  .win {
+    border: 2px solid;
+    border-color: #FFFFFF #404040 #404040 #FFFFFF;
+    background: #DFDCD2;
+  }
+  .titlebar {
+    background: #8B1E1E;
+    color: #FFFFFF;
+    padding: 5px 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .title-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: bold;
+    font-size: 13px;
+    letter-spacing: 0.02em;
+  }
+  .title-left img {
+    width: 20px;
+    height: 20px;
+    image-rendering: pixelated;
+  }
+  .title-right {
+    font-size: 11px;
+    color: #F3D5D5;
+    font-family: Menlo, Consolas, monospace;
+  }
+  .body-pad {
+    padding: 8px;
+  }
+  .main-btns {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .w95-btn {
+    background: #DFDCD2;
+    border: 2px solid;
+    border-color: #FFFFFF #404040 #404040 #FFFFFF;
+    color: #1A1A1A;
+    font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+    font-weight: bold;
+    font-size: 13px;
+    padding: 7px 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+  .w95-btn:active {
+    border-color: #404040 #FFFFFF #FFFFFF #404040;
+  }
+  .w95-btn.small {
+    font-size: 11px;
+    padding: 4px 8px;
+  }
+  .w95-btn.pressed {
+    background: #CECAC0;
+    border-color: #404040 #FFFFFF #FFFFFF #404040;
+  }
+  .w95-btn:disabled {
+    color: #7A756B;
+    cursor: default;
+  }
+  #btn-toggle {
+    flex: 1;
+  }
+  #btn-toggle.on {
+    background: #0E8A42;
+    border-color: #38C172 #064E24 #064E24 #38C172;
+    color: #FFFFFF;
+  }
+  #btn-toggle.on:active {
+    border-color: #064E24 #38C172 #38C172 #064E24;
+  }
+  #btn-advanced {
+    flex: 1;
+  }
+  .dot-on {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #8CF5B5;
+  }
+  .sunken-strip {
+    border: 1px solid;
+    border-color: #808080 #FFFFFF #FFFFFF #808080;
+    background: #EAE7DF;
+    padding: 5px 8px;
+    font-size: 12px;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sunken-strip:last-child {
+    margin-bottom: 0;
+  }
+  .metric-split {
+    justify-content: space-between;
+    font-family: Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: #2B2B2B;
+  }
+  .metric-sep {
+    color: #9A958B;
+  }
+  .sq {
+    width: 10px;
+    height: 10px;
+    border: 1px solid #2B2B2B;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .sq-fixed { background: #0E8A42; }
+  .sq-failed { background: #C81E1E; }
+  .sq-off { background: #7A756B; }
+  .sq-wait { background: #B45309; }
+  .status-fixed { color: #0A6E33; font-weight: bold; }
+  .status-failed { color: #B91C1C; font-weight: bold; }
+  .status-off { color: #4A4842; font-weight: bold; }
+  .status-wait { color: #6B4F1D; font-weight: bold; }
+  #advanced-panel {
+    display: none;
+    margin-top: 8px;
+  }
+  body.expanded #advanced-panel {
+    display: block;
+  }
+  .quick-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    margin-bottom: 8px;
+    padding: 6px;
+    border: 1px solid;
+    border-color: #808080 #FFFFFF #FFFFFF #808080;
+    background: #D6D2C7;
+  }
+  .quick-label {
+    font-size: 11px;
+    color: #333;
+    font-weight: bold;
+    margin-right: 2px;
+  }
+  .groupbox {
+    border: 1px solid #808080;
+    box-shadow: 1px 1px 0 #FFFFFF inset;
+    padding: 8px;
+    margin-bottom: 8px;
+  }
+  .groupbox legend {
+    font-size: 11px;
+    font-weight: bold;
+    color: #222;
+    padding: 0 4px;
+  }
+  #log-box {
+    background: #0A0A0A;
+    color: #00FF66;
+    font-family: Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.4;
+    height: 156px;
+    overflow-y: auto;
+    padding: 6px;
+    border: 2px solid;
+    border-color: #404040 #FFFFFF #FFFFFF #404040;
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: text;
+    margin-bottom: 7px;
+  }
+  .adv-actions {
+    display: flex;
+    gap: 6px;
+  }
+  .adv-actions .w95-btn {
+    flex: 1;
+  }
+  .footer-bar {
+    display: flex;
+    gap: 6px;
+  }
+  .footer-cell {
+    border: 1px solid;
+    border-color: #808080 #FFFFFF #FFFFFF #808080;
+    padding: 3px 7px;
+    font-size: 11px;
+    color: #333;
+    background: #DFDCD2;
+  }
+  .footer-cell.grow { flex: 1; }
+</style>
+</head>
+<body>
+  <div class="win">
+    <div class="titlebar">
+      <div class="title-left">
+        <img id="title-icon" src="icons/icon32.png" alt="icon">
+        <span>YouTube CC Fixer 95</span>
+      </div>
+      <div class="title-right" id="title-meta">v6.2</div>
+    </div>
+
+    <div class="body-pad">
+      <div class="main-btns">
+        <button id="btn-toggle" class="w95-btn">&#x52A0;&#x8F7D;&#x4E2D;...</button>
+        <button id="btn-advanced" class="w95-btn">&#x2261; &#x9AD8;&#x7EA7;</button>
+      </div>
+
+      <div class="sunken-strip metric-split">
+        <span id="meta-vid">&#x89C6;&#x9891;: --</span>
+        <span class="metric-sep">|</span>
+        <span id="meta-progress">&#x8FDB;&#x5EA6;: 0/0</span>
+      </div>
+
+      <div class="sunken-strip" id="repair-strip">
+        <span class="sq sq-wait" id="repair-sq"></span>
+        <span id="repair-text" class="status-wait">&#x68C0;&#x6D4B;&#x4E2D;...</span>
+      </div>
+
+      <div id="advanced-panel">
+        <div class="quick-bar">
+          <span class="quick-label">&#x5B57;&#x5E55;:</span>
+          <button id="btn-lang-cn" class="w95-btn small">&#x7EAF;&#x4E2D;&#x6587;</button>
+          <button id="btn-lang-bi" class="w95-btn small">&#x53CC;&#x8BED;</button>
+          <button id="btn-preset" class="w95-btn small">&#x6837;&#x5F0F;: --</button>
+          <button id="btn-scale-down" class="w95-btn small">A-</button>
+          <button id="btn-scale-up" class="w95-btn small">A+</button>
+        </div>
+
+        <fieldset class="groupbox">
+          <legend>&#x8FD0;&#x884C;&#x65E5;&#x5FD7;</legend>
+          <div id="log-box"></div>
+          <div class="adv-actions">
+            <button id="btn-export" class="w95-btn small">&#x5BFC;&#x51FA; .SRT</button>
+            <button id="btn-error-log" class="w95-btn small">&#x4E0B;&#x8F7D;&#x5931;&#x8D25;&#x65E5;&#x5FD7;</button>
+            <button id="btn-clear" class="w95-btn small">&#x6E05;&#x7A7A;&#x7F13;&#x5B58;</button>
+          </div>
+        </fieldset>
+
+        <div class="footer-bar">
+          <div class="footer-cell grow" id="footer-cache">&#x7F13;&#x5B58;: 0 &#x4E2A;&#x89C6;&#x9891;</div>
+          <div class="footer-cell" id="footer-ver">CC Fixer v6.2 [&#x6781;&#x7B80;]</div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
